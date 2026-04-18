@@ -1,0 +1,223 @@
+"""
+Smart Campus Energy Monitoring System - FastAPI Backend
+Run with: uvicorn main:app --reload --port 8000
+Install:  pip install fastapi uvicorn
+"""
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+import random
+import math
+import time
+from datetime import datetime, timedelta
+from typing import List, Dict, Any
+
+app = FastAPI(title="Smart Campus Energy Monitor")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+TARIFF = 8  # ₹ per unit
+
+BLOCKS = {
+    "block_a": {"name": "Block A (Classrooms)", "base_load": 45, "night_base": 5},
+    "block_b": {"name": "Block B (Labs)",       "base_load": 70, "night_base": 10},
+    "admin":   {"name": "Admin Block",           "base_load": 30, "night_base": 3},
+    "hostel":  {"name": "Hostel",                "base_load": 55, "night_base": 40},
+    "canteen": {"name": "Canteen",               "base_load": 25, "night_base": 2},
+}
+
+# In-memory state
+_forced_anomaly: Dict[str, str] = {}  # block_id -> anomaly_type
+
+
+def generate_reading(block_id: str, hour: int, forced: str = None) -> Dict[str, Any]:
+    cfg = BLOCKS[block_id]
+    is_night = hour < 6 or hour >= 22
+
+    # Base pattern
+    if is_night:
+        base = cfg["night_base"]
+    else:
+        # Peak at 10am and 2pm
+        peak = 1 + 0.4 * math.sin((hour - 10) * math.pi / 6)
+        base = cfg["base_load"] * max(0.4, peak)
+
+    # Add normal noise
+    value = base + random.gauss(0, base * 0.05)
+    anomaly_type = None
+
+    # Forced anomaly (from /simulate endpoint)
+    if forced == "spike":
+        value = base * random.uniform(2.5, 3.5)
+        anomaly_type = "spike"
+    elif forced == "drop":
+        value = 0.0
+        anomaly_type = "drop"
+    elif forced == "leakage":
+        if is_night:
+            value = cfg["base_load"] * random.uniform(0.85, 0.95)
+            anomaly_type = "leakage"
+    elif forced == "fluctuation":
+        value = base * random.uniform(0.3, 2.2) if random.random() > 0.4 else base
+        anomaly_type = "fluctuation" if abs(value - base) > base * 0.5 else None
+
+    # Random natural anomalies (5% chance)
+    if anomaly_type is None and random.random() < 0.05:
+        kind = random.choice(["spike", "drop", "leakage", "fluctuation"])
+        if kind == "spike":
+            value = base * random.uniform(2.0, 3.0)
+            anomaly_type = "spike"
+        elif kind == "drop":
+            value = 0.0
+            anomaly_type = "drop"
+        elif kind == "leakage" and is_night:
+            value = cfg["base_load"] * 0.9
+            anomaly_type = "leakage"
+
+    value = max(0, round(value, 2))
+    cost = round(value * TARIFF, 2)
+
+    return {
+        "block_id": block_id,
+        "block_name": cfg["name"],
+        "hour": hour,
+        "value": value,
+        "cost": cost,
+        "anomaly": anomaly_type,
+    }
+
+
+def classify_fault(anomaly_type: str, block_name: str, value: float, base: float) -> Dict:
+    extra_cost = round(abs(value - base) * TARIFF, 2)
+    if anomaly_type == "spike":
+        return {
+            "severity": "high",
+            "fault": "Possible Overload",
+            "message": f"⚠️ High energy spike in {block_name} – Possible overload",
+            "extra_cost": extra_cost,
+        }
+    elif anomaly_type == "drop":
+        return {
+            "severity": "critical",
+            "fault": "Power/Fuse Failure",
+            "message": f"🔴 Sudden drop to zero in {block_name} – Possible power failure",
+            "extra_cost": 0,
+        }
+    elif anomaly_type == "leakage":
+        return {
+            "severity": "medium",
+            "fault": "Energy Leakage",
+            "message": f"⚡ Constant high usage at night in {block_name} – Energy leakage suspected",
+            "extra_cost": extra_cost,
+        }
+    elif anomaly_type == "fluctuation":
+        return {
+            "severity": "medium",
+            "fault": "Machine Fault",
+            "message": f"⚙️ Irregular fluctuation in {block_name} – Possible machine fault",
+            "extra_cost": extra_cost,
+        }
+    return {}
+
+
+@app.get("/data")
+def get_data():
+    hour = datetime.now().hour
+    readings = []
+    for block_id in BLOCKS:
+        forced = _forced_anomaly.get(block_id)
+        r = generate_reading(block_id, hour, forced)
+        readings.append(r)
+    return {
+        "timestamp": datetime.now().isoformat(),
+        "hour": hour,
+        "readings": readings,
+        "total_cost": round(sum(r["cost"] for r in readings), 2),
+    }
+
+
+@app.get("/data/history")
+def get_history(hours: int = 24):
+    now = datetime.now()
+    history = {block_id: [] for block_id in BLOCKS}
+    for i in range(hours):
+        h = (now - timedelta(hours=hours - 1 - i)).hour
+        for block_id in BLOCKS:
+            r = generate_reading(block_id, h)
+            r["ts"] = (now - timedelta(hours=hours - 1 - i)).strftime("%H:%M")
+            history[block_id].append(r)
+    return history
+
+
+@app.get("/anomalies")
+def get_anomalies():
+    hour = datetime.now().hour
+    anomalies = []
+    for block_id in BLOCKS:
+        forced = _forced_anomaly.get(block_id)
+        r = generate_reading(block_id, hour, forced)
+        if r["anomaly"]:
+            cfg = BLOCKS[block_id]
+            base = cfg["night_base"] if (hour < 6 or hour >= 22) else cfg["base_load"]
+            fault = classify_fault(r["anomaly"], r["block_name"], r["value"], base)
+            anomalies.append({**r, **fault})
+    return {"anomalies": anomalies, "count": len(anomalies)}
+
+
+@app.get("/alerts")
+def get_alerts():
+    result = get_anomalies()
+    alerts = []
+    for a in result["anomalies"]:
+        alerts.append({
+            "block": a["block_name"],
+            "severity": a.get("severity", "medium"),
+            "message": a.get("message", ""),
+            "fault": a.get("fault", ""),
+            "extra_cost": a.get("extra_cost", 0),
+            "timestamp": datetime.now().strftime("%H:%M:%S"),
+        })
+    return {"alerts": alerts}
+
+
+@app.post("/simulate/{block_id}/{anomaly_type}")
+def simulate_anomaly(block_id: str, anomaly_type: str):
+    if block_id not in BLOCKS:
+        return {"error": "Unknown block"}
+    if anomaly_type not in ("spike", "drop", "leakage", "fluctuation", "clear"):
+        return {"error": "Unknown anomaly type"}
+    if anomaly_type == "clear":
+        _forced_anomaly.pop(block_id, None)
+    else:
+        _forced_anomaly[block_id] = anomaly_type
+    return {"status": "ok", "block": block_id, "anomaly": anomaly_type}
+
+
+@app.get("/stats")
+def get_stats():
+    hour = datetime.now().hour
+    readings = [generate_reading(bid, hour) for bid in BLOCKS]
+    peak = max(readings, key=lambda r: r["value"])
+    total_units = sum(r["value"] for r in readings)
+    total_cost = round(total_units * TARIFF, 2)
+
+    # Predict next hour (simple +5% heuristic)
+    next_hour = (hour + 1) % 24
+    predictions = {}
+    for r in readings:
+        cfg = BLOCKS[r["block_id"]]
+        base = cfg["night_base"] if (next_hour < 6 or next_hour >= 22) else cfg["base_load"]
+        predictions[r["block_id"]] = round(base * 1.05, 2)
+
+    return {
+        "peak_block": peak["block_name"],
+        "peak_value": peak["value"],
+        "total_units": round(total_units, 2),
+        "total_cost": total_cost,
+        "predictions": predictions,
+    }
